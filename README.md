@@ -258,17 +258,30 @@ la traccia ha un vertice ogni 6 m con ±0,3 m di rumore.)
   (~2,1 km) e un pilota simulato a ~70 km/h (`preview_curve_demo.gif`). A
   schermo c'è "DEMO". Al primo percorso valido la demo si spegne.
 - **Chronos** non invia la geometria: con solo Chronos la vista CURVA resta in demo.
-- **Formato BLE** (`src/route_rx.h`, `ROUTE_BLE_ENABLE 1`):
+- **Formato BLE** (`src/route_rx.h`, `ROUTE_BLE_ENABLE 1`; encoder in
+  `HudBle.kt`):
   - Servizio `8d1f0001-6a4c-4b3e-9a0e-7c2d5f1e4b00`, caratteristica
-    `8d1f0002-6a4c-4b3e-9a0e-7c2d5f1e4b00` (WRITE / WRITE_NR), 1 scrittura =
-    1 pacchetto, little-endian, lat/lon in gradi × 10⁷:
+    `8d1f0002-6a4c-4b3e-9a0e-7c2d5f1e4b00`. Il firmware accetta
+    **WRITE | WRITE_NR**. L'app scrive **con risposta**
+    (`WRITE_TYPE_DEFAULT`) e aspetta il callback (timeout 2,5 s).
+  - 1 scrittura = 1 pacchetto, little-endian, lat/lon in gradi × 10⁷.
   - `0x01 BEGIN`: u16 nPunti, i32 lat0, i32 lon0 (origine)
-  - `0x02 POINTS`: u16 indicePrimo, u8 n, n × (i32 lat, i32 lon) — fino a 30
-    punti per pacchetto con MTU 247, in ordine
+  - `0x02 POINTS`: u16 indicePrimo, u8 n, n × (i32 lat, i32 lon), in ordine.
+    Il firmware commenta fino a 30 punti con MTU 247; **l'app manda al massimo
+    20** (`HudBle.pointsPerPacket()`, `coerceIn(2, 20)`).
   - `0x03 END`: u16 nPunti → calcolo delle curve se il conteggio torna
   - `0x04 POS`: i32 lat, i32 lon, u16 velocità (0,1 km/h), u16 rotta (0,1°)
   - `0x05 CLEAR`
-  - Capacità: 12 km di percorso (2400 campioni da 5 m, ~36 KB di RAM).
+  - `0x06 GUIDE`: manovra, distanze, ETA, via UTF-8 (max 72 byte) — layout
+    ICONA/MAPPA (`HudBle.Pkt.guide`)
+  - `0x07 CTRL`: cmd 1 layout, 2 specchio, 3 luminosità, 4 display on/off
+    (pannello Display dell'app)
+  - `0x08 SIDES`: laterali della mini-mappa (`Geo.kt`)
+  - Finestra in ricezione: **1000 punti** (`RouteReceiver::RX_MAX_PTS`).
+    Dopo il ricampionamento a 5 m la rotta in RAM è **2400 punti = 12 km**
+    (`curve::MAX_PTS`). Un GPX più lungo va a finestre.
+  - Mittente di banco senza app: `python3 tools/send_route.py` (citato in
+    `config.h`; l'app è il canale normale).
 
 ### ⚠️ Avvertenza di sicurezza
 
@@ -328,17 +341,33 @@ quando e quanto frenare:
 
 L'app è il sorgente `android/` (package `it.diy.hudnav`). Si installa l'APK di
 debug sul telefono; non è sul Play Store. Cerca il BLE `HUD-Moto`, manda
-percorso e posizione, e dal pannello Display cambia layout e specchio.
-Aprire il monitor seriale sull'ESP32 DevKit resetta la scheda (DTR del CP210x)
-e il collegamento va rifatto.
+percorso e posizione, e dal pannello Display cambia layout e specchio
+(`0x07 CTRL`). Aprire il monitor seriale sull'ESP32 DevKit resetta la scheda
+(DTR del CP210x) e il collegamento va rifatto.
 
-Compilare e installare (dalla cartella `android/`, con il telefono in debug USB):
+**Build.** JDK **17**, Android SDK **37** (`compileSdk` / `targetSdk`; `minSdk`
+26), Android Gradle Plugin **9.4.1**, Gradle **9.6.0**. Mappa: osmdroid 6.1.18.
+Serve `android/local.properties` con `sdk.dir=…` (è nel `.gitignore`).
+
+Su `main` la cartella `android/` ha `gradle/wrapper/gradle-wrapper.properties`
+ma **non** `gradlew`, `gradlew.bat` né `gradle-wrapper.jar`. `gradlew
+installDebug` quindi fallisce su un clone pulito. Tre vie:
+
+1. Aprire `android/` in Android Studio (Studio genera il wrapper).
+2. Da una macchina con Gradle: `cd android && gradle wrapper --gradle-version 9.6.0`
+3. Prendere wrapper e jar dal PR aperto
+   [#1](https://github.com/EnricoMenegatti/Moto_HUD/pull/1) (Material 3; ripristina
+   il wrapper 9.6.0). Non è ancora in `main`.
+
+Poi, con il telefono in debug USB:
 
 ```bash
-gradlew installDebug
+cd android
+./gradlew installDebug          # Windows: gradlew.bat installDebug
 ```
 
-I giri sul Pixel 4a e sull'emulatore sono in `TEST_TELEFONO_ESP.md` e
+I test JUnit host sono in `android/app/src/test/` (`PhraseTest.kt`). I giri
+sul Pixel 4a e sull'emulatore sono in `TEST_TELEFONO_ESP.md` e
 `TEST_APP_EMULATORE.md`.
 
 ### Chronos (ancora nel firmware, non è il percorso attuale)
@@ -400,6 +429,8 @@ viene ribaltato solo nella copia verso l'OLED (`display.cpp`).
 |---|---|
 | Display nero | Controlla VCC 3V3/GND/SDA/SCL; prova `OLED_ADDR 0x3D`; sul monitor seriale cerca "SSD1306 non trovato". |
 | Immagine disturbata in moto | Cavi I2C corti e intrecciati, pull-up 4,7 kΩ, alimentazione filtrata; resta a 100 kHz. |
+| `gradlew: command not found` / `No such file` | Su `main` mancano `android/gradlew` e `gradle-wrapper.jar` | Genera il wrapper (Studio o `gradle wrapper --gradle-version 9.6.0`) oppure usa i file del [PR #1](https://github.com/EnricoMenegatti/Moto_HUD/pull/1) |
+| SDK location not found | `local.properties` non è nel git | Crea `android/local.properties` con `sdk.dir` (o `ANDROID_HOME`) |
 | "HUD-Moto" non appare nella ricerca | Rimuovilo dalle impostazioni Bluetooth di Android se l'avevi associato lì; riavvia l'ESP32; concedi all'app HUD Nav "Dispositivi nelle vicinanze" e la posizione. |
 | Connesso ma solo orologio, con l'app HUD Nav | La navigazione sull'app non è partita, oppure il percorso non è arrivato: sul seriale deve comparire `ROUTE percorso`. |
 | "Nav OFF: vedi Chronos" | È la risposta di Chronos, non dell'app HUD Nav. Con l'app propria non è il messaggio atteso. |
